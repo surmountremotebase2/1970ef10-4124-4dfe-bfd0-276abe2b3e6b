@@ -1,6 +1,7 @@
 """
 TRIPLE BULLET -- 5 tickers, 3 slots, per-ticker exits.
-Updated 2026-09-08. Two changes from the version that ran 09-02 to 09-08.
+Updated 2026-09-08. ONE change from the version that ran 09-02 to 09-08:
+an unguarded KeyError in the entry path is now guarded.
 
     SOXL   35% take profit,  8% trailing stop
     AGQ    30%              12%
@@ -12,46 +13,10 @@ Updated 2026-09-08. Two changes from the version that ran 09-02 to 09-08.
             AND price > its own 200-bar mean
             AND bar volume >= 1.8x its own 20-bar average
             highest relative volume wins ties
-            one new position per bar, THREE positions max, 31% each
+            one new position per bar, THREE positions max, 33.33% each
 
 --------------------------------------------------------------------------
-CHANGE 1 -- POSITION SIZE 33.33% -> 31%
-
-Three slots at 33.33% is 99.99% of the account. There is no headroom, so
-the moment any position needs to grow the order cannot be funded and the
-broker clips it.
-
-This is not theoretical. On 2026-09-08 the engine exited UCO and opened
-AGQ and SOXL, and BOTH filled at exactly $939.86 -- roughly half the
-intended size -- because the UCO proceeds had not settled and there was
-not enough cash for two full slots. The identical amounts are the
-signature of a target the platform could not fund and scaled down.
-
-Measured on the local harness, 12 months to 2026-09-01, $5,600, 1 bp:
-
-    size      final $     CAGR    maxDD   Sharpe   orders/yr
-    0.3333    $16,698    199.3%   -44.0%   1.95      487
-    0.32      $17,014    205.0%   -42.7%   2.01      442
-    0.31      $16,987    204.5%   -41.6%   2.04      437
-    0.30      $16,926    203.4%   -40.4%   2.07      439
-
-Return, drawdown AND Sharpe all improve. Drawdown and Sharpe are
-perfectly monotone across the four settings and return rises then
-plateaus -- the plateau shape this project treats as a real effect
-rather than a lucky cell. The harness models the constraint directly
-(`spend = min(delta, cash)`), so the 33.33% control was being starved of
-cash in every backtest ever run on it.
-
-0.31 leaves a 7% buffer. 0.32 measured marginally better on return and
-0.30 on drawdown; anywhere in 0.30-0.32 is the same decision.
-
-WHAT THIS DOES NOT FIX: the harness credits a sale instantly, while a
-real sale settles T+1. The specific 09-08 event -- buying with unsettled
-proceeds -- cannot appear in any backtest, and a buffer does not create
-settled cash. Expect occasional short fills on the same day as an exit.
-
---------------------------------------------------------------------------
-CHANGE 2 -- AN UNGUARDED KeyError IN THE ENTRY PATH
+THE FIX -- AN UNGUARDED KeyError IN THE ENTRY PATH
 
 `hist` is built as [b[t] for b in d if t in b], skipping bars the ticker
 is missing from, so a ticker can score off its LAST AVAILABLE bar while
@@ -59,7 +24,7 @@ being absent from the CURRENT one. The old code then did:
 
     "entry_price": d[-1][best]["close"]      # KeyError
 
-Reproduced against the deployed file: KeyError: 'SOXL', unhandled. A
+Reproduced against the previous file: KeyError: 'SOXL', unhandled. A
 ticker is omitted from a bar when it had no trades in that 5-minute
 window, which the thin names (AGQ, UCO, GDXU) do far more often than
 SOXL or TECL. The exit loop has always guarded for exactly this; the
@@ -70,8 +35,67 @@ actually present, so a missing ticker costs the next-best name rather
 than crashing the run.
 
 THE LOCAL HARNESS CANNOT CATCH THIS -- it passes every ticker in every
-bar, so the branch never executes. That is also why this change is inert
-in a backtest: it should reproduce the 0.31 numbers above exactly.
+bar, so the branch never executes. That is also why the change is inert
+in a backtest, and the A/B confirms it: identical results to the dollar
+with and without the guard.
+
+--------------------------------------------------------------------------
+POSITION SIZE: 33.33% TESTED AGAINST 31% AND KEPT. DO NOT REDO THIS.
+
+Three slots at 33.33% is 99.99% of the account, and on 2026-09-08 the
+engine opened AGQ and SOXL that both filled at exactly $939.86 -- about
+half size -- because the UCO proceeds sold that morning had not settled.
+That prompted a full test of a smaller size.
+
+LOCAL HARNESS said cut it. 12 months to 2026-09-01, $5,600, 1 bp:
+
+    size      final $     CAGR    maxDD   Sharpe   orders/yr
+    0.3333    $16,698    199.3%   -44.0%   1.95      487
+    0.32      $17,014    205.0%   -42.7%   2.01      442
+    0.31      $16,987    204.5%   -41.6%   2.04      437
+    0.30      $16,926    203.4%   -40.4%   2.07      439
+    0.28      $16,770    200.6%   -37.9%   2.14      439
+
+Every row beat the control on all three axes, monotone in drawdown and
+Sharpe. It looked decisive.
+
+SURMOUNT SAID THE OPPOSITE, and Surmount is the platform that trades:
+
+                    33.33%      31%
+    total return    372.23%   349.69%    -22.5 points
+    max drawdown     37.69%    35.86%    -1.83 (better)
+    Sharpe             2.59      2.62    +0.03
+    Calmar             9.88      9.80    -0.08
+    entries             237       237    IDENTICAL
+
+The same 237 entries both times -- only the sizes differed -- so the gap
+is purely reduced exposure. On $5,600 that is about $1,263 of forgone
+gain to save roughly $475 at the worst drawdown. A bad trade.
+
+WHY THE TWO DISAGREE: the local harness clips a buy to available cash
+(`spend = min(delta, cash)`), so at 99.99% invested it starves itself.
+Surmount's backtest does not appear to. The cash-starvation effect is a
+HARNESS ARTIFACT, and on the platform that matters, less exposure simply
+means less money -- this project's most-confirmed law.
+
+AND IT WOULD NOT HAVE HELPED ANYWAY. The 09-08 short fill needed $3,810
+of settled cash against $1,887 available. A 7% buffer does not fix a T+1
+settlement gap. Reverted to 33.33%.
+
+--------------------------------------------------------------------------
+KNOWN, UNMEASURED: 39 SAME-BAR EXIT -> RE-ENTRY EVENTS
+
+The entry loop skips tickers in `active_positions` but NOT tickers in
+`exited_tickers`. So a take-profit can fire and the same ticker be
+rebought two lines later in the SAME bar, at the same price, with a fresh
+entry price and a fresh peak. The 12-month log shows this 39 times --
+16% of all entries, mostly UCO and GDXU.
+
+This is structurally the same mechanism as the amnesia-recovery block
+that was removed after measuring 372% -> 283%. It is NOT new and it is
+present in every backtest this engine has ever produced, so it is not a
+regression. But nobody has measured it. Left alone deliberately pending
+a controlled A/B.
 
 --------------------------------------------------------------------------
 HOW THE EXITS WERE FOUND
@@ -115,10 +139,10 @@ class TradingStrategy(Strategy):
     def __init__(self):
         self.tickers = ["TECL", "SOXL", "AGQ", "UCO", "GDXU"]
 
-        # 3 x 31% = 93%, leaving a 7% cash buffer. At 33.33% the book is
-        # 99.99% invested and every order competes with itself for cash.
-        # See CHANGE 1 in the docstring for the measured comparison.
-        self.allocation_size = 0.31
+        # 33.33%. A smaller size was tested end to end on 2026-09-08 and
+        # REJECTED -- it cost 22.5 points of return on Surmount to save
+        # 1.8 points of drawdown. See the docstring before changing it.
+        self.allocation_size = 0.3333
         self.max_positions = 3
         self.vwap_len = 12            # bars, = 1 hour
         self.rvol_threshold = 1.8
@@ -269,7 +293,7 @@ class TradingStrategy(Strategy):
                     if sc > 0:
                         scores[t] = sc
 
-            # CHANGE 2. `hist` skips bars a ticker is missing from, so a
+            # THE FIX. `hist` skips bars a ticker is missing from, so a
             # ticker can score off its last available bar while being
             # ABSENT from the current one -- which happens whenever it had
             # no trades in the window. The old code reached straight into
