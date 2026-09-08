@@ -1,3 +1,109 @@
+"""
+TRIPLE BULLET -- 5 tickers, 3 slots, per-ticker exits.
+Updated 2026-09-08. Two changes from the version that ran 09-02 to 09-08.
+
+    SOXL   35% take profit,  8% trailing stop
+    AGQ    30%              12%
+    GDXU   25%              12%
+    TECL   10%               4%
+    UCO     3%               8%
+
+    entry   price > its own 12-bar VWAP
+            AND price > its own 200-bar mean
+            AND bar volume >= 1.8x its own 20-bar average
+            highest relative volume wins ties
+            one new position per bar, THREE positions max, 31% each
+
+--------------------------------------------------------------------------
+CHANGE 1 -- POSITION SIZE 33.33% -> 31%
+
+Three slots at 33.33% is 99.99% of the account. There is no headroom, so
+the moment any position needs to grow the order cannot be funded and the
+broker clips it.
+
+This is not theoretical. On 2026-09-08 the engine exited UCO and opened
+AGQ and SOXL, and BOTH filled at exactly $939.86 -- roughly half the
+intended size -- because the UCO proceeds had not settled and there was
+not enough cash for two full slots. The identical amounts are the
+signature of a target the platform could not fund and scaled down.
+
+Measured on the local harness, 12 months to 2026-09-01, $5,600, 1 bp:
+
+    size      final $     CAGR    maxDD   Sharpe   orders/yr
+    0.3333    $16,698    199.3%   -44.0%   1.95      487
+    0.32      $17,014    205.0%   -42.7%   2.01      442
+    0.31      $16,987    204.5%   -41.6%   2.04      437
+    0.30      $16,926    203.4%   -40.4%   2.07      439
+
+Return, drawdown AND Sharpe all improve. Drawdown and Sharpe are
+perfectly monotone across the four settings and return rises then
+plateaus -- the plateau shape this project treats as a real effect
+rather than a lucky cell. The harness models the constraint directly
+(`spend = min(delta, cash)`), so the 33.33% control was being starved of
+cash in every backtest ever run on it.
+
+0.31 leaves a 7% buffer. 0.32 measured marginally better on return and
+0.30 on drawdown; anywhere in 0.30-0.32 is the same decision.
+
+WHAT THIS DOES NOT FIX: the harness credits a sale instantly, while a
+real sale settles T+1. The specific 09-08 event -- buying with unsettled
+proceeds -- cannot appear in any backtest, and a buffer does not create
+settled cash. Expect occasional short fills on the same day as an exit.
+
+--------------------------------------------------------------------------
+CHANGE 2 -- AN UNGUARDED KeyError IN THE ENTRY PATH
+
+`hist` is built as [b[t] for b in d if t in b], skipping bars the ticker
+is missing from, so a ticker can score off its LAST AVAILABLE bar while
+being absent from the CURRENT one. The old code then did:
+
+    "entry_price": d[-1][best]["close"]      # KeyError
+
+Reproduced against the deployed file: KeyError: 'SOXL', unhandled. A
+ticker is omitted from a bar when it had no trades in that 5-minute
+window, which the thin names (AGQ, UCO, GDXU) do far more often than
+SOXL or TECL. The exit loop has always guarded for exactly this; the
+entry path did not.
+
+The fix walks candidates by descending RVOL and takes the best one
+actually present, so a missing ticker costs the next-best name rather
+than crashing the run.
+
+THE LOCAL HARNESS CANNOT CATCH THIS -- it passes every ticker in every
+bar, so the branch never executes. That is also why this change is inert
+in a backtest: it should reproduce the 0.31 numbers above exactly.
+
+--------------------------------------------------------------------------
+HOW THE EXITS WERE FOUND
+
+Each ticker was tested ALONE -- one ticker, one slot, full size -- so the
+only thing varying is its own exit pair against its own price action.
+Every earlier attempt changed one ticker's stop while the others competed
+for slots and then measured the PORTFOLIO, which measured the reshuffle
+rather than the ticker.
+
+Selection is by COMPOUNDED growth across three INDEPENDENT years
+(Y1 23/24 x Y2 24/25 x Y3 25/26). NOT ONE TICKER WANTED THE FLAT 25%/12%
+default, which had never itself been tested -- it ranked 12th of 30 for
+SOXL and 19th of 30 for TECL.
+
+The exits PASSED walk-forward: fitted on Y1+Y2 and traded blind through
+Y3 they returned 267.8% against the in-sample 202.5% and a flat default's
+51.6%. The ROSTER did not get that test and cannot -- GDXU is in the book
+because it did well 2023-26.
+
+GDXU runs 25%/12%, changed 2026-09-01. Every 12% variant beat the old
+20/20 on compounded growth and turned both losing years positive. The
+deciding evidence was reaction time: in the June 2026 metals crash 20/20
+lost 20% in TWO DAYS, 25/12 in six.
+
+CONCENTRATION, the main risk: TECL and SOXL correlate 0.91 and are close
+to one instrument; GDXU and AGQ are both metals.
+
+NO REGIME AWARENESS. The longest lookback is 200 five-minute bars, about
+2.6 trading days. The off-switch is manual and deliberate.
+"""
+
 from surmount.base_class import Strategy, TargetAllocation
 from surmount.logging import log
 import pandas as pd
@@ -9,16 +115,24 @@ class TradingStrategy(Strategy):
     def __init__(self):
         self.tickers = ["TECL", "SOXL", "AGQ", "UCO", "GDXU"]
 
-        self.allocation_size = 0.33
+        # 3 x 31% = 93%, leaving a 7% cash buffer. At 33.33% the book is
+        # 99.99% invested and every order competes with itself for cash.
+        # See CHANGE 1 in the docstring for the measured comparison.
+        self.allocation_size = 0.31
         self.max_positions = 3
-        self.vwap_len = 12
+        self.vwap_len = 12            # bars, = 1 hour
         self.rvol_threshold = 1.8
 
-        # GDXU changed from 20/20 to 25/12 on 2026-09-01. Across six
-        # years in the full book every 12% stop variant beat 20/20 and
-        # turned both losing years positive. The deciding evidence was
-        # reaction time: in the June 2026 metals crash the old settings
-        # lost 20% in TWO DAYS; 25/12 stretches that to six.
+        # --- EXITS, PER TICKER -------------------------------------
+        #   ticker   TP / stop   3yr growth   worst yr   worst DD
+        #   SOXL      35% /  8%     11.47x      +64.7%     -54.9%
+        #   AGQ       30% / 12%      4.22x      +28.1%     -61.3%
+        #   GDXU      25% / 12%   (changed 2026-09-01, see docstring)
+        #   TECL      10% /  4%      3.87x      +48.4%     -41.0%   (edge)
+        #   UCO        3% /  8%      1.83x       +6.5%     -37.5%   (edge)
+        #
+        # TECL and UCO winners sit on a grid EDGE, so those two are floors
+        # rather than peaks and may improve further outside the range.
         self.take_profits = {
             "TECL": 0.10,
             "SOXL": 0.35,
@@ -33,9 +147,13 @@ class TradingStrategy(Strategy):
             "UCO":  0.08,
             "GDXU": 0.12,
         }
+        # fallback for any ticker missing from the dicts above
         self.take_profit_pct = 0.25
         self.trailing_stop_pct = 0.12
 
+        # {"TICKER": {"entry_price": X, "peak_price": Y, "weight": W}}
+        # weight drifts with P&L rather than being reset, so the platform
+        # is handed the position's real weight and places no needless trade
         self.active_positions = {}
         self.exited_tickers = []
 
@@ -72,6 +190,11 @@ class TradingStrategy(Strategy):
         return 0
 
     def _observed_weight(self, ticker, holdings):
+        """The position's ACTUAL weight now, as the platform reports it.
+
+        None when unavailable or not expressed as a fraction, in which case
+        the caller falls back to the weight tracked internally.
+        """
         if not holdings:
             return None
         raw = holdings.get(ticker, None)
@@ -94,16 +217,15 @@ class TradingStrategy(Strategy):
         # returns None, _observed_weight silently fails, and every
         # position falls back to allocation_size on the next submission
         # -- which is the forced-rebalance bug the drifted-weight logic
-        # exists to prevent. It fails QUIETLY, which is why it can run
-        # for months unnoticed.
+        # was written to prevent. It fails QUIETLY, which is why it can
+        # run for months unnoticed. Normalising the keys costs one line.
         raw_holdings = data.get("holdings", {}) or {}
         holdings = {str(k).upper(): v for k, v in raw_holdings.items()}
-
         self.exited_tickers = []
         state_changed = False
         newly_entered = set()
 
-        # bookkeeping only -- record what each position is really worth
+        # --- bookkeeping only: record real weights, place no trades ---
         for t in self.active_positions:
             observed = self._observed_weight(t, holdings)
             if observed is not None:
@@ -147,21 +269,36 @@ class TradingStrategy(Strategy):
                     if sc > 0:
                         scores[t] = sc
 
-            if scores:
-                best = max(scores, key=scores.get)
+            # CHANGE 2. `hist` skips bars a ticker is missing from, so a
+            # ticker can score off its last available bar while being
+            # ABSENT from the current one -- which happens whenever it had
+            # no trades in the window. The old code reached straight into
+            # d[-1][best] and raised KeyError, killing the run. Take the
+            # best candidate that is actually present instead, so a missing
+            # ticker costs the next-best name rather than the whole bar.
+            best = None
+            for cand in sorted(scores, key=scores.get, reverse=True):
+                cbar = d[-1].get(cand)
+                if cbar and cbar.get("close"):
+                    best = cand
+                    break
+
+            if best is not None:
+                cp = d[-1][best]["close"]
                 self.active_positions[best] = {
-                    "entry_price": d[-1][best]["close"],
-                    "peak_price": d[-1][best]["close"],
+                    "entry_price": cp,
+                    "peak_price": cp,
                     "weight": self.allocation_size,
                 }
                 newly_entered.add(best)
                 state_changed = True
-                log(f"SWING ENTRY (33%): {best} | RVOL: {scores[best]:.2f}")
+                log(f"SWING ENTRY ({self.allocation_size:.0%}): {best} | RVOL: {scores[best]:.2f}")
 
-        # --- 3. submit only on a real entry or exit ----------------
-        # A new position gets allocation_size. Existing ones are
-        # submitted at the weight they have drifted to, so the platform
-        # sees no difference and trades nothing.
+        # --- 3. submit the book ------------------------------------
+        # A new position gets allocation_size. Existing ones are submitted
+        # at the weight they have actually drifted to, so the platform sees
+        # no difference and trades nothing. Resetting every position to its
+        # entry weight sells down winners and tops up losers.
         if state_changed:
             alloc = {}
             for t, m in self.active_positions.items():
