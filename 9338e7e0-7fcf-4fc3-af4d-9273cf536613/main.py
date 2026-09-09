@@ -1,7 +1,11 @@
 """
 TRIPLE BULLET -- 5 tickers, 3 slots, per-ticker exits.
-Updated 2026-09-08. ONE change from the version that ran 09-02 to 09-08:
-an unguarded KeyError in the entry path is now guarded.
+Updated 2026-09-08. TWO defensive changes from the version that ran
+09-02 to 09-08. Neither alters the trading logic.
+
+  1. an unguarded KeyError in the entry path is now guarded
+  2. allocations carry EXPLICIT ZEROS, never an empty dict -- Surmount
+     engineering's own recommendation, 2026-09-08
 
     SOXL   35% take profit,  8% trailing stop
     AGQ    30%              12%
@@ -16,7 +20,57 @@ an unguarded KeyError in the entry path is now guarded.
             one new position per bar, THREE positions max, 33.33% each
 
 --------------------------------------------------------------------------
-THE FIX -- AN UNGUARDED KeyError IN THE ENTRY PATH
+CHANGE 2 -- EXPLICIT ZEROS INSTEAD OF AN EMPTY DICT
+
+Surmount engineering, 2026-09-08, unprompted:
+
+    "We have noticed a small discrepancy in investigating this between
+     live and backtested data that we are going to be fixing. In order
+     to avoid this discrepancy and make the backtester and live strategy
+     behave the same, you can have it return explicit zeros instead of
+     an empty dict i.e TargetAllocation({t: 0 for t in self.assets})"
+
+The previous version built `alloc = {}` and filled it from open
+positions, so going flat submitted `TargetAllocation({})`. **That
+happened 18 times in the 12-month log.** Now every ticker is always
+named, zeros included.
+
+--------------------------------------------------------------------------
+WHAT ELSE THEIR ANSWER CHANGED -- READ BEFORE TOUCHING THE WEIGHTS
+
+`data["holdings"]` IS NOT POSITIONS. It is "the strategy's own last
+non-None return value, zero-filled for every asset in assets... target
+weights, not positions. Nothing from the broker feeds back."
+
+**So `_observed_weight()` reads back the number this file last SUBMITTED,
+not the weight the position has drifted to.** Live, it returns 0.3333
+because that is what was sent last time, so the drifted-weight logic
+below is a NO-OP and every submission resets all three positions to a
+flat 33.33%. That is the trimming the user spotted on 09-01 (a 4.01% UCO
+gain producing a 2.60% sell) and the mechanism is now confirmed.
+
+**IT ONLY LOOKS FIXED IN BACKTEST.** The local harness computes holdings
+from real share counts, so the strategy submits genuine drifted weights
+and the rebalance is harmless. Surmount confirm this exact live/backtest
+gap. The "274 of 388 ALLOC lines carry non-33% weights" evidence is a
+backtest artifact.
+
+**THE FIX IS NOT IN THIS FILE ON PURPOSE.** Deriving real weights from
+prices (a virtual book of shares and cash) would work, but the cost of
+the trimming has never been measured against live behaviour. Measure
+first: `backtest_surmount.py --holdings-mode echo` now reproduces what
+Surmount actually does. Three fixes have already been built in this
+project against an unverified model of this platform and all three were
+worse than doing nothing.
+
+**AND AMNESIA RECOVERY IS NOW PERMANENTLY IMPOSSIBLE.** `holdings` is
+this engine's own memory handed back, so it can never reveal a position
+the engine has forgotten. Worse, the snapshot is restored from a database
+on restart while `active_positions` is not -- so after a restart it would
+fire on every ticker and re-adopt at the wrong basis. It stays out.
+
+--------------------------------------------------------------------------
+CHANGE 1 -- AN UNGUARDED KeyError IN THE ENTRY PATH
 
 `hist` is built as [b[t] for b in d if t in b], skipping bars the ticker
 is missing from, so a ticker can score off its LAST AVAILABLE bar while
@@ -34,10 +88,8 @@ The fix walks candidates by descending RVOL and takes the best one
 actually present, so a missing ticker costs the next-best name rather
 than crashing the run.
 
-THE LOCAL HARNESS CANNOT CATCH THIS -- it passes every ticker in every
-bar, so the branch never executes. That is also why the change is inert
-in a backtest, and the A/B confirms it: identical results to the dollar
-with and without the guard.
+Surmount confirm a throw is survivable -- "Repeated when the cycle
+throws" -- so this costs a bar, not the engine. Worth guarding anyway.
 
 --------------------------------------------------------------------------
 POSITION SIZE: 33.33% TESTED AGAINST 31% AND KEPT. DO NOT REDO THIS.
@@ -176,8 +228,6 @@ class TradingStrategy(Strategy):
         self.trailing_stop_pct = 0.12
 
         # {"TICKER": {"entry_price": X, "peak_price": Y, "weight": W}}
-        # weight drifts with P&L rather than being reset, so the platform
-        # is handed the position's real weight and places no needless trade
         self.active_positions = {}
         self.exited_tickers = []
 
@@ -214,10 +264,12 @@ class TradingStrategy(Strategy):
         return 0
 
     def _observed_weight(self, ticker, holdings):
-        """The position's ACTUAL weight now, as the platform reports it.
+        """The weight the platform reports for this ticker, or None.
 
-        None when unavailable or not expressed as a fraction, in which case
-        the caller falls back to the weight tracked internally.
+        NOTE 2026-09-08: on Surmount LIVE this returns the weight this
+        strategy last SUBMITTED, not the weight the position has drifted
+        to. See the docstring. Kept because it is correct in backtest and
+        harmless live, but it is not doing the job it was written for.
         """
         if not holdings:
             return None
@@ -236,13 +288,9 @@ class TradingStrategy(Strategy):
             return None
 
         # --- DATA SCRUBBER -----------------------------------------
-        # The platform does not reliably return uppercase keys in
-        # `holdings`. If they come back lowercase, holdings.get("TECL")
-        # returns None, _observed_weight silently fails, and every
-        # position falls back to allocation_size on the next submission
-        # -- which is the forced-rebalance bug the drifted-weight logic
-        # was written to prevent. It fails QUIETLY, which is why it can
-        # run for months unnoticed. Normalising the keys costs one line.
+        # If the platform ever returns lowercase keys, holdings.get("TECL")
+        # returns None and _observed_weight silently fails. One line of
+        # insurance; it fails QUIETLY otherwise.
         raw_holdings = data.get("holdings", {}) or {}
         holdings = {str(k).upper(): v for k, v in raw_holdings.items()}
         self.exited_tickers = []
@@ -293,13 +341,11 @@ class TradingStrategy(Strategy):
                     if sc > 0:
                         scores[t] = sc
 
-            # THE FIX. `hist` skips bars a ticker is missing from, so a
+            # CHANGE 1. `hist` skips bars a ticker is missing from, so a
             # ticker can score off its last available bar while being
-            # ABSENT from the current one -- which happens whenever it had
-            # no trades in the window. The old code reached straight into
-            # d[-1][best] and raised KeyError, killing the run. Take the
-            # best candidate that is actually present instead, so a missing
-            # ticker costs the next-best name rather than the whole bar.
+            # ABSENT from the current one. The old code reached straight
+            # into d[-1][best] and raised KeyError. Take the best
+            # candidate actually present instead.
             best = None
             for cand in sorted(scores, key=scores.get, reverse=True):
                 cbar = d[-1].get(cand)
@@ -319,19 +365,22 @@ class TradingStrategy(Strategy):
                 log(f"SWING ENTRY ({self.allocation_size:.0%}): {best} | RVOL: {scores[best]:.2f}")
 
         # --- 3. submit the book ------------------------------------
-        # A new position gets allocation_size. Existing ones are submitted
-        # at the weight they have actually drifted to, so the platform sees
-        # no difference and trades nothing. Resetting every position to its
-        # entry weight sells down winners and tops up losers.
         if state_changed:
-            alloc = {}
+            # CHANGE 2. EXPLICIT ZEROS, never an empty dict. Surmount
+            # engineering 2026-09-08: returning explicit zeros instead of
+            # an empty dict avoids a live/backtest discrepancy they have
+            # found and are fixing. The previous version submitted
+            # TargetAllocation({}) every time the book went flat -- 18
+            # times in the 12-month log.
+            alloc = {t: 0.0 for t in self.tickers}
             for t, m in self.active_positions.items():
                 alloc[t] = (self.allocation_size if t in newly_entered
                             else m.get("weight", self.allocation_size))
             total = sum(alloc.values())
             if total > 1.0:
                 alloc = {t: w / total for t, w in alloc.items()}
-            log("ALLOC: " + ", ".join(f"{t} {w:.1%}" for t, w in alloc.items()))
+            held = ", ".join(f"{t} {w:.1%}" for t, w in alloc.items() if w > 0)
+            log("ALLOC: " + (held if held else "FLAT (all zero)"))
             return TargetAllocation(alloc)
 
         return None
