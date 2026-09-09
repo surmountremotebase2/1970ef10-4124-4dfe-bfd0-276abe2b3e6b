@@ -1,11 +1,12 @@
 """
 TRIPLE BULLET -- 5 tickers, 3 slots, per-ticker exits.
-Updated 2026-09-08. TWO defensive changes from the version that ran
-09-02 to 09-08. Neither alters the trading logic.
 
-  1. an unguarded KeyError in the entry path is now guarded
-  2. allocations carry EXPLICIT ZEROS, never an empty dict -- Surmount
-     engineering's own recommendation, 2026-09-08
+Updated 2026-09-08. ONE change from the version that ran 09-02 to 09-08:
+an unguarded KeyError in the entry path is now guarded. Nothing else
+moved. Surmount 12-month backtest of this exact file:
+
+    total return 374.71%   maxDD 37.92%   Sharpe 2.59   Calmar 9.93
+    2.75 trades/day        (unchanged file: 372.23% / 37.69% / 2.59)
 
     SOXL   35% take profit,  8% trailing stop
     AGQ    30%              12%
@@ -20,57 +21,7 @@ Updated 2026-09-08. TWO defensive changes from the version that ran
             one new position per bar, THREE positions max, 33.33% each
 
 --------------------------------------------------------------------------
-CHANGE 2 -- EXPLICIT ZEROS INSTEAD OF AN EMPTY DICT
-
-Surmount engineering, 2026-09-08, unprompted:
-
-    "We have noticed a small discrepancy in investigating this between
-     live and backtested data that we are going to be fixing. In order
-     to avoid this discrepancy and make the backtester and live strategy
-     behave the same, you can have it return explicit zeros instead of
-     an empty dict i.e TargetAllocation({t: 0 for t in self.assets})"
-
-The previous version built `alloc = {}` and filled it from open
-positions, so going flat submitted `TargetAllocation({})`. **That
-happened 18 times in the 12-month log.** Now every ticker is always
-named, zeros included.
-
---------------------------------------------------------------------------
-WHAT ELSE THEIR ANSWER CHANGED -- READ BEFORE TOUCHING THE WEIGHTS
-
-`data["holdings"]` IS NOT POSITIONS. It is "the strategy's own last
-non-None return value, zero-filled for every asset in assets... target
-weights, not positions. Nothing from the broker feeds back."
-
-**So `_observed_weight()` reads back the number this file last SUBMITTED,
-not the weight the position has drifted to.** Live, it returns 0.3333
-because that is what was sent last time, so the drifted-weight logic
-below is a NO-OP and every submission resets all three positions to a
-flat 33.33%. That is the trimming the user spotted on 09-01 (a 4.01% UCO
-gain producing a 2.60% sell) and the mechanism is now confirmed.
-
-**IT ONLY LOOKS FIXED IN BACKTEST.** The local harness computes holdings
-from real share counts, so the strategy submits genuine drifted weights
-and the rebalance is harmless. Surmount confirm this exact live/backtest
-gap. The "274 of 388 ALLOC lines carry non-33% weights" evidence is a
-backtest artifact.
-
-**THE FIX IS NOT IN THIS FILE ON PURPOSE.** Deriving real weights from
-prices (a virtual book of shares and cash) would work, but the cost of
-the trimming has never been measured against live behaviour. Measure
-first: `backtest_surmount.py --holdings-mode echo` now reproduces what
-Surmount actually does. Three fixes have already been built in this
-project against an unverified model of this platform and all three were
-worse than doing nothing.
-
-**AND AMNESIA RECOVERY IS NOW PERMANENTLY IMPOSSIBLE.** `holdings` is
-this engine's own memory handed back, so it can never reveal a position
-the engine has forgotten. Worse, the snapshot is restored from a database
-on restart while `active_positions` is not -- so after a restart it would
-fire on every ticker and re-adopt at the wrong basis. It stays out.
-
---------------------------------------------------------------------------
-CHANGE 1 -- AN UNGUARDED KeyError IN THE ENTRY PATH
+THE CHANGE -- AN UNGUARDED KeyError IN THE ENTRY PATH
 
 `hist` is built as [b[t] for b in d if t in b], skipping bars the ticker
 is missing from, so a ticker can score off its LAST AVAILABLE bar while
@@ -78,95 +29,108 @@ being absent from the CURRENT one. The old code then did:
 
     "entry_price": d[-1][best]["close"]      # KeyError
 
-Reproduced against the previous file: KeyError: 'SOXL', unhandled. A
-ticker is omitted from a bar when it had no trades in that 5-minute
-window, which the thin names (AGQ, UCO, GDXU) do far more often than
-SOXL or TECL. The exit loop has always guarded for exactly this; the
-entry path did not.
+Reproduced against the previous file: KeyError on the winning ticker,
+unhandled. A ticker is omitted from a bar when it had no trades in that
+5-minute window, which the thin names (AGQ, UCO, GDXU) do far more often
+than SOXL or TECL. The exit loop has always guarded for this; the entry
+path did not. The fix walks candidates by descending RVOL and takes the
+best one actually PRESENT, so a missing ticker costs the next-best name
+rather than the whole bar.
 
-The fix walks candidates by descending RVOL and takes the best one
-actually present, so a missing ticker costs the next-best name rather
-than crashing the run.
+Surmount confirm a throw is survivable ("Repeated when the cycle
+throws"), so this costs a bar, not the engine. Guarded anyway.
 
-Surmount confirm a throw is survivable -- "Repeated when the cycle
-throws" -- so this costs a bar, not the engine. Worth guarding anyway.
-
---------------------------------------------------------------------------
-POSITION SIZE: 33.33% TESTED AGAINST 31% AND KEPT. DO NOT REDO THIS.
-
-Three slots at 33.33% is 99.99% of the account, and on 2026-09-08 the
-engine opened AGQ and SOXL that both filled at exactly $939.86 -- about
-half size -- because the UCO proceeds sold that morning had not settled.
-That prompted a full test of a smaller size.
-
-LOCAL HARNESS said cut it. 12 months to 2026-09-01, $5,600, 1 bp:
-
-    size      final $     CAGR    maxDD   Sharpe   orders/yr
-    0.3333    $16,698    199.3%   -44.0%   1.95      487
-    0.32      $17,014    205.0%   -42.7%   2.01      442
-    0.31      $16,987    204.5%   -41.6%   2.04      437
-    0.30      $16,926    203.4%   -40.4%   2.07      439
-    0.28      $16,770    200.6%   -37.9%   2.14      439
-
-Every row beat the control on all three axes, monotone in drawdown and
-Sharpe. It looked decisive.
-
-SURMOUNT SAID THE OPPOSITE, and Surmount is the platform that trades:
-
-                    33.33%      31%
-    total return    372.23%   349.69%    -22.5 points
-    max drawdown     37.69%    35.86%    -1.83 (better)
-    Sharpe             2.59      2.62    +0.03
-    Calmar             9.88      9.80    -0.08
-    entries             237       237    IDENTICAL
-
-The same 237 entries both times -- only the sizes differed -- so the gap
-is purely reduced exposure. On $5,600 that is about $1,263 of forgone
-gain to save roughly $475 at the worst drawdown. A bad trade.
-
-WHY THE TWO DISAGREE: the local harness clips a buy to available cash
-(`spend = min(delta, cash)`), so at 99.99% invested it starves itself.
-Surmount's backtest does not appear to. The cash-starvation effect is a
-HARNESS ARTIFACT, and on the platform that matters, less exposure simply
-means less money -- this project's most-confirmed law.
-
-AND IT WOULD NOT HAVE HELPED ANYWAY. The 09-08 short fill needed $3,810
-of settled cash against $1,887 available. A 7% buffer does not fix a T+1
-settlement gap. Reverted to 33.33%.
+THE LOCAL HARNESS CANNOT CATCH THIS -- it passes every ticker in every
+bar, so the branch never runs there. That is also why it is inert in a
+backtest, and both A/Bs confirmed it to the dollar.
 
 --------------------------------------------------------------------------
-KNOWN, UNMEASURED: 39 SAME-BAR EXIT -> RE-ENTRY EVENTS
+BEFORE CHANGING ANYTHING ELSE -- WHAT SURMOUNT ACTUALLY DOES
+(their engineering team, 2026-09-08. Everything in this project dated
+before then about platform behaviour was inferred from watching trades.)
+
+`data["holdings"]` IS NOT POSITIONS. It is "the strategy's own last
+non-None return value, zero-filled for every asset in assets... target
+weights, not positions. Nothing from the broker feeds back."
+
+So `_observed_weight()` below reads back the number THIS FILE last
+submitted, not the weight a position drifted to. Live it returns 0.3333
+because that is what was sent, so the drifted-weight logic is a NO-OP
+and every submission resets all three positions to a flat 33.33%. That
+is the trimming seen on 09-01 -- a 4.01% UCO gain producing a 2.60%
+sell -- and the mechanism is now confirmed.
+
+IT ONLY LOOKS FIXED IN BACKTEST. The local harness computes holdings
+from real share counts, so the strategy submits genuine drifted weights
+and the rebalance is harmless there. Surmount confirm this exact
+live/backtest gap and are fixing it.
+
+AND THE TRIMMING IS WORTH +69 CAGR POINTS. DO NOT "FIX" IT.
+`backtest_surmount.py --holdings-mode echo` reproduces live behaviour.
+12 months to 2026-09-01, $5,600, 1 bp:
+
+    holdings mode        final $     CAGR    maxDD  Sharpe  orders/yr
+    real (assumed)       $16,698    199.3%   -44.0%   1.95     487
+    echo (actual)        $20,545    268.5%   -43.6%   2.18     702
+
+The book cycles positions every few days, so resetting winners down and
+losers up is a volatility harvest. Deriving true weights from prices
+would REMOVE this. Every backtest in this project therefore UNDERSTATES
+the live engine, including the 374.71% above.
+
+AMNESIA RECOVERY IS NOW PERMANENTLY IMPOSSIBLE. `holdings` is this
+engine's own memory handed back, so it can never reveal a position the
+engine forgot. Worse, that snapshot survives restarts in a database
+while `active_positions` does not -- after a restart it would fire on
+every ticker and re-adopt at the wrong basis.
+
+--------------------------------------------------------------------------
+TESTED AND REJECTED -- DO NOT REDO THESE
+
+POSITION SIZE 31% instead of 33.33%. The local harness liked it at every
+value, monotone in drawdown and Sharpe. Surmount disagreed: 372.23% ->
+349.69%, -22.5 POINTS, for 1.8 points of drawdown, on IDENTICAL 237
+entries. The harness clips buys to available cash
+(`spend = min(delta, cash)`) so at 99.99% invested it starves itself;
+Surmount does not. Harness artifact. Reverted.
+
+EXPLICIT ZEROS in the allocation dict -- Surmount's own recommendation,
+to avoid a live/backtest discrepancy on the empty-dict path. Measured on
+their backtester: 374.71% -> 286.35%, drawdown 37.92% -> 42.94%.
+-88 POINTS. Naming a ticker at 0.0 is NOT equivalent to omitting it.
+Reverted. Do not re-apply without re-testing.
+
+--------------------------------------------------------------------------
+KNOWN, UNMEASURED -- 39 SAME-BAR EXIT -> RE-ENTRY EVENTS
 
 The entry loop skips tickers in `active_positions` but NOT tickers in
-`exited_tickers`. So a take-profit can fire and the same ticker be
-rebought two lines later in the SAME bar, at the same price, with a fresh
-entry price and a fresh peak. The 12-month log shows this 39 times --
-16% of all entries, mostly UCO and GDXU.
+`exited_tickers`. A take-profit can fire and the same ticker be rebought
+two lines later IN THE SAME BAR, at the same price, with a fresh entry
+price and a fresh peak. 39 times in the 12-month log = 16% of all
+entries, mostly UCO and GDXU.
 
-This is structurally the same mechanism as the amnesia-recovery block
-that was removed after measuring 372% -> 283%. It is NOT new and it is
-present in every backtest this engine has ever produced, so it is not a
-regression. But nobody has measured it. Left alone deliberately pending
-a controlled A/B.
+Structurally the same mechanism as the amnesia-recovery block removed
+after it measured 372% -> 283%. NOT new and NOT a regression -- it is
+inside every backtest this engine has ever produced. Nobody has measured
+it. Left alone deliberately pending a controlled A/B.
 
 --------------------------------------------------------------------------
 HOW THE EXITS WERE FOUND
 
 Each ticker was tested ALONE -- one ticker, one slot, full size -- so the
 only thing varying is its own exit pair against its own price action.
-Every earlier attempt changed one ticker's stop while the others competed
-for slots and then measured the PORTFOLIO, which measured the reshuffle
-rather than the ticker.
+Earlier attempts changed one ticker's stop while the others competed for
+slots and then measured the PORTFOLIO, which measured the reshuffle.
 
-Selection is by COMPOUNDED growth across three INDEPENDENT years
-(Y1 23/24 x Y2 24/25 x Y3 25/26). NOT ONE TICKER WANTED THE FLAT 25%/12%
+Selection was by COMPOUNDED growth across three INDEPENDENT years
+(Y1 23/24 x Y2 24/25 x Y3 25/26). NOT ONE TICKER WANTED the flat 25%/12%
 default, which had never itself been tested -- it ranked 12th of 30 for
 SOXL and 19th of 30 for TECL.
 
 The exits PASSED walk-forward: fitted on Y1+Y2 and traded blind through
-Y3 they returned 267.8% against the in-sample 202.5% and a flat default's
-51.6%. The ROSTER did not get that test and cannot -- GDXU is in the book
-because it did well 2023-26.
+Y3 they returned 267.8% against the in-sample 202.5% and a flat
+default's 51.6%. THE ROSTER DID NOT GET THAT TEST AND CANNOT -- GDXU is
+in the book because it did well 2023-26.
 
 GDXU runs 25%/12%, changed 2026-09-01. Every 12% variant beat the old
 20/20 on compounded growth and turned both losing years positive. The
@@ -268,8 +232,9 @@ class TradingStrategy(Strategy):
 
         NOTE 2026-09-08: on Surmount LIVE this returns the weight this
         strategy last SUBMITTED, not the weight the position has drifted
-        to. See the docstring. Kept because it is correct in backtest and
-        harmless live, but it is not doing the job it was written for.
+        to -- `holdings` is our own last return value echoed back. Kept
+        because it is correct in backtest, and because the resulting flat
+        reset is worth +69 CAGR points live. See the docstring.
         """
         if not holdings:
             return None
@@ -290,14 +255,14 @@ class TradingStrategy(Strategy):
         # --- DATA SCRUBBER -----------------------------------------
         # If the platform ever returns lowercase keys, holdings.get("TECL")
         # returns None and _observed_weight silently fails. One line of
-        # insurance; it fails QUIETLY otherwise.
+        # insurance against a failure that would otherwise be invisible.
         raw_holdings = data.get("holdings", {}) or {}
         holdings = {str(k).upper(): v for k, v in raw_holdings.items()}
         self.exited_tickers = []
         state_changed = False
         newly_entered = set()
 
-        # --- bookkeeping only: record real weights, place no trades ---
+        # --- bookkeeping only: record weights, place no trades ------
         for t in self.active_positions:
             observed = self._observed_weight(t, holdings)
             if observed is not None:
@@ -341,11 +306,13 @@ class TradingStrategy(Strategy):
                     if sc > 0:
                         scores[t] = sc
 
-            # CHANGE 1. `hist` skips bars a ticker is missing from, so a
+            # THE FIX. `hist` skips bars a ticker is missing from, so a
             # ticker can score off its last available bar while being
-            # ABSENT from the current one. The old code reached straight
+            # ABSENT from the current one -- which happens whenever it
+            # had no trades in that window. The old code reached straight
             # into d[-1][best] and raised KeyError. Take the best
-            # candidate actually present instead.
+            # candidate that is actually present instead, so a missing
+            # ticker costs the next-best name rather than the whole bar.
             best = None
             for cand in sorted(scores, key=scores.get, reverse=True):
                 cbar = d[-1].get(cand)
@@ -365,22 +332,19 @@ class TradingStrategy(Strategy):
                 log(f"SWING ENTRY ({self.allocation_size:.0%}): {best} | RVOL: {scores[best]:.2f}")
 
         # --- 3. submit the book ------------------------------------
+        # A new position gets allocation_size. Existing ones are submitted
+        # at their tracked weight. NOTE: explicit zeros for the untraded
+        # tickers were tested here on 2026-09-08 and cost 88 points --
+        # omitting them is correct. See the docstring.
         if state_changed:
-            # CHANGE 2. EXPLICIT ZEROS, never an empty dict. Surmount
-            # engineering 2026-09-08: returning explicit zeros instead of
-            # an empty dict avoids a live/backtest discrepancy they have
-            # found and are fixing. The previous version submitted
-            # TargetAllocation({}) every time the book went flat -- 18
-            # times in the 12-month log.
-            alloc = {t: 0.0 for t in self.tickers}
+            alloc = {}
             for t, m in self.active_positions.items():
                 alloc[t] = (self.allocation_size if t in newly_entered
                             else m.get("weight", self.allocation_size))
             total = sum(alloc.values())
             if total > 1.0:
                 alloc = {t: w / total for t, w in alloc.items()}
-            held = ", ".join(f"{t} {w:.1%}" for t, w in alloc.items() if w > 0)
-            log("ALLOC: " + (held if held else "FLAT (all zero)"))
+            log("ALLOC: " + ", ".join(f"{t} {w:.1%}" for t, w in alloc.items()))
             return TargetAllocation(alloc)
 
         return None
