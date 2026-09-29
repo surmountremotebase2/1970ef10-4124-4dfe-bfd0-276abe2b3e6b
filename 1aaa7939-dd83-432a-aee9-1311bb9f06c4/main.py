@@ -142,6 +142,60 @@ to one instrument; GDXU and AGQ are both metals.
 
 NO REGIME AWARENESS. The longest lookback is 200 five-minute bars, about
 2.6 trading days. The off-switch is manual and deliberate.
+
+--------------------------------------------------------------------------
+PERSISTENT MEMORY -- ADDED 2026-09-29, THE ONLY CHANGE FROM THE 09-16 FILE
+
+`persistent_attrs = ["active_positions"]` below. Surmount saves and
+restores exactly the names listed, so `active_positions` -- entry price
+and tracked peak for every open position -- now survives a restart.
+
+WHY IT MATTERS. Before this, a Surmount deployment rebuilt the strategy
+from __init__ and every open position lost its stop and its target. That
+is the 2026-09-15 UCO incident: the position stayed in the account, the
+engine forgot it existed, and the next entry signal sold it as a side
+effect at an arbitrary price. The standing mitigation was to flatten the
+book by hand before every announced deployment. This replaces that.
+
+ONLY `active_positions` IS DECLARED. `exited_tickers` is reset to [] at
+the top of every run(), so it is per-bar scratch, not state -- declaring
+it would persist nothing meaningful. Surmount's own example lists both;
+for this file that would be cargo cult.
+
+NEVER DECLARE `take_profits`, `trailing_stops`, `tickers` OR ANY OTHER
+SETTING. Per Surmount's docs, a declared name is read from the saved
+snapshot and NOT from the code -- so changing GDXU from 20/20 to 25/12
+would silently fail to take effect. That is the 2026-09-11 bug recreated
+permanently by our own hand. Settings must stay in __init__, undeclared,
+so an edit actually applies.
+
+THE NEW OPERATING RULE, AND IT CUTS BOTH WAYS:
+
+  SURMOUNT's deployments  -> nothing to do. Memory survives. This is the
+                             entire point and it retires the flatten rule.
+  YOUR OWN pause/restart  -> a pause LIQUIDATES the account but the saved
+                             memory SURVIVES, so the engine would restart
+                             believing it owns what was just sold: slots
+                             look full, entries are silently skipped, and
+                             it eventually acts on a stale cost basis.
+                             BE FLAT, or bump `memory_version`, which
+                             discards the snapshot and starts from
+                             __init__.
+
+DEPLOY PROCEDURE UNCHANGED: liquidate, then deploy as a BRAND NEW
+strategy. A new strategy has no saved snapshot, so it starts clean.
+Harrison confirmed this is the recommended route (2026-09-29).
+
+INERT IN BACKTEST, BY DESIGN. Surmount: "Declared attributes are ordinary
+in-process values in a backtest... every backtest starts from the
+__init__ values." So this file must reproduce the previous one TO THE
+DOLLAR on a Surmount backtest. If it does not, something else changed --
+that A/B is the control, and it is the only pre-deploy check available.
+
+TYPES ARE ALREADY SAFE. Surmount accepts dict (string keys), list, str,
+int, float, bool, None and nesting of those, and REJECTS sets, tuples,
+DataFrames and datetimes outright. `active_positions` is
+{str: {str: float}} throughout, so no conversion is needed.
 """
 
 from surmount.base_class import Strategy, TargetAllocation
@@ -151,6 +205,14 @@ import numpy as np
 
 
 class TradingStrategy(Strategy):
+
+    # Surmount saves and restores exactly these names across a restart.
+    # ONLY state belongs here -- never settings. See the docstring.
+    persistent_attrs = ["active_positions"]
+
+    # Bump this to DISCARD the saved snapshot and start from __init__.
+    # Needed after any manual liquidation of a running strategy.
+    memory_version = 1
 
     def __init__(self):
         self.tickers = ["TECL", "SOXL", "AGQ", "UCO", "GDXU"]
