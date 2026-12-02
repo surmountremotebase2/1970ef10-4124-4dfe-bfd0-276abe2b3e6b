@@ -1,38 +1,22 @@
+"""DATA PROBE -- BACKTEST ONLY, NEVER DEPLOY. Prints the bars Surmount itself has for one morning,
+so they can be compared with Alpaca SIP. It holds a token 1% of TECL only so the backtest has a trade.
+
+Lines look like:  P 09:45 SOXL 43.47 v8692981 r3.0 Q1
+  close, volume, volume / its 20-bar average, Q1 = meets all three entry rules.
+"""
+
 from surmount.base_class import Strategy, TargetAllocation
 from surmount.logging import log
-import pandas as pd
-import numpy as np
+
+DAY = "2026-12-01"
+TIMES = ["09:30", "09:35", "09:40", "09:45", "09:50", "09:55", "10:00", "12:40", "12:45"]
 
 
 class TradingStrategy(Strategy):
 
     def __init__(self):
         self.tickers = ["TECL", "SOXL", "AGQ", "UCO", "GDXU"]
-
-        self.allocation_size = 0.33
-        self.max_positions = 3
-        self.vwap_len = 12
-        self.rvol_threshold = 1.8
-
-        self.take_profits = {
-            "TECL": 0.10,
-            "SOXL": 0.35,
-            "AGQ":  0.30,
-            "UCO":  0.03,
-            "GDXU": 0.25,
-        }
-        self.trailing_stops = {
-            "TECL": 0.04,
-            "SOXL": 0.08,
-            "AGQ":  0.12,
-            "UCO":  0.08,
-            "GDXU": 0.12,
-        }
-        self.take_profit_pct = 0.25
-        self.trailing_stop_pct = 0.12
-
-        self.active_positions = {}
-        self.ghost_cooldowns = {}
+        self.started = False
 
     @property
     def interval(self):
@@ -42,149 +26,29 @@ class TradingStrategy(Strategy):
     def assets(self):
         return self.tickers
 
-    def take_profit_for(self, ticker):
-        return self.take_profits.get(ticker, self.take_profit_pct)
-
-    def trailing_stop_for(self, ticker):
-        return self.trailing_stops.get(ticker, self.trailing_stop_pct)
-
-    def get_conviction_score(self, history):
-        if len(history) < 200:
-            return 0
-        df = pd.DataFrame(history)
-
-        recent_df = df.tail(self.vwap_len)
-        vwap = (recent_df["close"] * recent_df["volume"]).sum() / recent_df["volume"].sum()
-        current_price = df["close"].iloc[-1]
-
-        avg_vol = df["volume"].tail(20).mean()
-        rvol = df["volume"].iloc[-1] / avg_vol if avg_vol > 0 else 0
-
-        sma_macro = df["close"].tail(200).mean()
-
-        if current_price > vwap and current_price > sma_macro and rvol >= self.rvol_threshold:
-            return rvol
-        return 0
-
-    def _observed_weight(self, ticker, holdings):
-        if not holdings:
-            return None
-        raw = holdings.get(ticker, None)
-        if raw is None:
-            return None
-        try:
-            w = float(raw)
-        except (TypeError, ValueError):
-            return None
-        return w if 0.0 < w <= 1.0 else None
-
     def run(self, data):
         d = data.get("ohlcv")
         if not d:
             return None
-
-        holdings = data.get("holdings", {})
-        state_changed = False
-        newly_entered = set()
-
-        # Step cooldowns down by 1 bar
-        for t in list(self.ghost_cooldowns.keys()):
-            self.ghost_cooldowns[t] -= 1
-            if self.ghost_cooldowns[t] <= 0:
-                del self.ghost_cooldowns[t]
-
-        # Case scrubber for the duplicate buy glitch
-        clean_holdings = {str(k).upper(): v for k, v in holdings.items()}
-
-        # 1. HYDRATE STATE: Cure amnesia and prevent forced rebalancing
-        for t, raw_weight in clean_holdings.items():
-            if t not in self.tickers:
-                continue
-            
-            # Settlement lag guard
-            if t in self.ghost_cooldowns:
-                continue
-                
-            observed = self._observed_weight(t, clean_holdings)
-            if observed is not None and observed > 0:
-                if t not in self.active_positions:
-                    # Max positions guard
-                    if len(self.active_positions) >= self.max_positions:
-                        continue
-                        
-                    bar = d[-1].get(t)
-                    if bar:
-                        cp = bar["close"]
-                        self.active_positions[t] = {
-                            "entry_price": cp,  
-                            "peak_price": cp,
-                            "weight": observed
-                        }
-                        log(f"AMNESIA RECOVERY: Re-tracking {t} at {cp} with weight {observed:.2%}")
-                else:
-                    self.active_positions[t]["weight"] = observed
-
-        # 2. MANAGE EXITS
-        for t, m in list(self.active_positions.items()):
+        for t in self.tickers:
             bar = d[-1].get(t)
             if not bar:
                 continue
-            cp = bar["close"]
-
-            if cp > m["peak_price"]:
-                self.active_positions[t]["peak_price"] = cp
-
-            tp = self.take_profit_for(t)
-            if cp >= m["entry_price"] * (1 + tp):
-                log(f"TAKE PROFIT ({tp:.0%}): {t} exit at {cp}.")
-                self.ghost_cooldowns[t] = 3 # 2 bars observed lag + 1 buffer
-                del self.active_positions[t]
-                state_changed = True
+            stamp = str(bar.get("date", ""))
+            if not stamp.startswith(DAY) or stamp[11:16] not in TIMES:
                 continue
-
-            st = self.trailing_stop_for(t)
-            if cp <= m["peak_price"] * (1 - st):
-                log(f"SWING STOP ({st:.0%}): {t} exit at {cp}.")
-                self.ghost_cooldowns[t] = 3 # 2 bars observed lag + 1 buffer
-                del self.active_positions[t]
-                state_changed = True
+            hist = [b[t] for b in d if t in b]
+            if len(hist) < 200:
+                log(f"P {stamp[11:16]} {t} only {len(hist)} bars")
                 continue
-
-        # 3. MANAGE ENTRIES
-        if len(self.active_positions) < self.max_positions:
-            scores = {}
-            for t in self.tickers:
-                if t in self.active_positions:
-                    continue
-                hist = [b[t] for b in d if t in b]
-                if hist:
-                    sc = self.get_conviction_score(hist)
-                    if sc > 0:
-                        scores[t] = sc
-
-            if scores:
-                best = max(scores, key=scores.get)
-                self.active_positions[best] = {
-                    "entry_price": d[-1][best]["close"],
-                    "peak_price": d[-1][best]["close"],
-                    "weight": self.allocation_size,
-                }
-                newly_entered.add(best)
-                state_changed = True
-                log(f"SWING ENTRY (33%): {best} | RVOL: {scores[best]:.2f}")
-
-        # 4. ALLOCATE
-        if state_changed:
-            alloc = {}
-            for t, m in self.active_positions.items():
-                alloc[t] = (self.allocation_size if t in newly_entered
-                            else m.get("weight", self.allocation_size))
-            
-            total = sum(alloc.values())
-            if total > 1.0:
-                alloc = {t: w / total for t, w in alloc.items()}
-                
-            log("ALLOC: " + ", ".join(f"{t} {w:.1%}" for t, w in alloc.items()))
-            return TargetAllocation(alloc)
-
+            c = [float(x["close"]) for x in hist[-200:]]
+            v = [float(x["volume"]) for x in hist[-200:]]
+            vwap = sum(a * b for a, b in zip(c[-12:], v[-12:])) / max(sum(v[-12:]), 1.0)
+            avg = sum(v[-20:]) / 20.0
+            r = v[-1] / avg if avg > 0 else 0.0
+            q = int(c[-1] > vwap and c[-1] > sum(c) / 200.0 and r >= 1.8)
+            log(f"P {stamp[11:16]} {t} {c[-1]:.2f} v{v[-1]:.0f} r{r:.1f} Q{q}")
+        if not self.started:
+            self.started = True
+            return TargetAllocation({"TECL": 0.01})
         return None
